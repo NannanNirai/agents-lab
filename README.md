@@ -24,6 +24,7 @@ An AI assistant that screens freelance job posts and helps decide which ones are
 - **Locked to its owner.** The bot answers only one Telegram chat ID, for messages and button presses.
 - **Prompt-injection aware.** Job text is treated as data, never as instructions.
 - **No secrets in code.** Tokens and keys are read from environment variables.
+- **Grounded drafting.** Proposals use only facts from my profile; every draft is reviewed by me before sending.
 
 **Run it**
 
@@ -35,7 +36,7 @@ export ALLOWED_CHAT_ID=...
 python job_scout/bot.py
 ```
 
-**Status:** v0.2: extraction, filters, scoring and buttons work. Next: proposal drafting, persistent memory, deployment on Render.
+**Status:** v0.3: extraction, filters, scoring, buttons and proposal drafting in my own style (few-shot, grounded in my real profile) work. Next: persistent memory and deployment on Render.
 
 ## Built with
 
