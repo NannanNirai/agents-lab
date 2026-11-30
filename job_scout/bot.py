@@ -3,7 +3,7 @@ from typing import Optional
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
-import os
+import os 
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]          # secrets come from the environment,
 API = f"https://api.telegram.org/bot{TOKEN}"      # never from the code
