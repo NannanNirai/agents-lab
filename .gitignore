@@ -216,9 +216,11 @@ tempCodeRunnerFile.py
 
 # Marimo
 marimo/_static/
-*.db
 marimo/_lsp/
 __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# Job Scout database (personal data, never commit)
+*.db
+
