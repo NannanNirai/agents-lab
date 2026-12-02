@@ -216,6 +216,7 @@ tempCodeRunnerFile.py
 
 # Marimo
 marimo/_static/
+*.db
 marimo/_lsp/
 __marimo__/
 
