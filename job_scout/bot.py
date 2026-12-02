@@ -1,23 +1,20 @@
-import requests, time
+import requests, time, sqlite3, hashlib, re, datetime
 from typing import Optional
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
-import os 
+import os
 
-TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]          # secrets come from the environment,
-API = f"https://api.telegram.org/bot{TOKEN}"      # never from the code
-client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-ALLOWED_CHAT_ID = int(os.environ["ALLOWED_CHAT_ID"])
+TOKEN = userdata.get("TELEGRAM_BOT_TOKEN")
+API = f"https://api.telegram.org/bot{TOKEN}"
+client = genai.Client(api_key=userdata.get("GEMINI_API_KEY"))
+MODEL = "gemini-3.5-flash-lite"
+ALLOWED_CHAT_ID = 1259115538
 
-# ================= MY PROFILE (edit freely) =================
-MY_PROFILE = """Muralidharan Chinniah, screenwriter and independent filmmaker from Coimbatore, India.
-Wrote and directed a feature film (Mr. Misunderstanding, 2020, Amazon Prime).
-Skills: scriptwriting in Tamil, Malayalam and English; AI videos; AI adverts;
-Flask and AI integration (Python, Gemini API); learning AI agents."""
+# ================= MY PROFILE  ⬅ paste YOUR current version here =================
+MY_PROFILE = """PASTE YOUR MY_PROFILE TEXT HERE"""
 
-# ================= 1. THE JOB FORM (from Day 10) =================
+# ================= 1. THE JOB FORM =================
 class Job(BaseModel):
     title: str
     job_type: Optional[str] = Field(description="'hourly' or 'fixed'; null if not stated")
@@ -44,7 +41,7 @@ def extract_job(text):
         raise ValueError("The model could not fill the form")
     return r.parsed
 
-# ================= 2. HARD FILTERS (from Day 10) =================
+# ================= 2. HARD FILTERS =================
 MIN_FIXED, MIN_HOURLY = 350, 20
 SKIP_WORDS = ["test task", "unpaid"]
 
@@ -75,7 +72,7 @@ def check_filters(job, raw_text):
         flags.append("fixed budget not shown")
     return len(reasons) == 0, reasons, flags
 
-# ================= 3. SCORING (NEW) =================
+# ================= 3. SCORING =================
 class Score(BaseModel):
     skill_fit: int = Field(description="0-10 per the rubric")
     pay: int = Field(description="0-10 per the rubric")
@@ -114,20 +111,17 @@ def score_job(raw_text, job):
     s = r.parsed
     if s is None:
         raise ValueError("The model could not fill the score form")
-    parts = {
-        "skill_fit": s.skill_fit, "pay": s.pay,
-        "client_quality": s.client_quality, "clarity": s.clarity,
-        "competition": competition_score(job.proposals),
-    }
-    parts = {k: max(0, min(10, v)) for k, v in parts.items()}      # validation: keep 0-10
-    total = round(sum(parts[k] * WEIGHTS[k] for k in WEIGHTS), 1)   # CODE does the maths
+    parts = {"skill_fit": s.skill_fit, "pay": s.pay, "client_quality": s.client_quality,
+             "clarity": s.clarity, "competition": competition_score(job.proposals)}
+    parts = {k: max(0, min(10, v)) for k, v in parts.items()}
+    total = round(sum(parts[k] * WEIGHTS[k] for k in WEIGHTS), 1)
     return total, parts, s
 
 # ================= 4. FORMAT THE REPLY =================
 def money(v):
     return f"${v:g}" if v is not None else "?"
 
-def format_reply(job, passed, reasons, flags, scored=None):
+def format_reply(job, passed, reasons, flags, scored=None, jid=None):
     if job.job_type == "fixed":
         pay = f"Fixed {money(job.fixed_budget_usd)}"
     elif job.job_type == "hourly":
@@ -137,6 +131,8 @@ def format_reply(job, passed, reasons, flags, scored=None):
     head = "❌ SKIP"
     if passed:
         head = "✅ PASSES filters" + (f"  ·  ⭐ {scored[0]} / 10" if scored else "")
+    if jid:
+        head += f"  ·  #{jid}"
     lines = [head, "", f"📌 {job.title}", f"💰 {pay}", f"📝 {job.summary}",
              f"👥 Proposals: {job.proposals or 'not shown'}"]
     if scored:
@@ -151,28 +147,10 @@ def format_reply(job, passed, reasons, flags, scored=None):
         lines += ["", "⚠️ Check on the job page:"] + [f"• {f}" for f in flags]
     return "\n".join(lines)
 
-  # ================= 4b. PROPOSAL DRAFTING (NEW, Day 12) =================
+# ================= 4b. PROPOSAL DRAFTING  ⬅ paste YOUR examples here =================
 MY_EXAMPLES = [
-"""Crafting a compelling screenplay for an 8-10 minute cinematic docudrama that balances real-world subjects with dramatic storytelling sounds like a wonderful project. 
-
-As an independent filmmaker and screenwriter, I bring a filmmaker's mindset to structure, pacing, and emotional stakes, ensuring the script relies on strong visual storytelling rather than heavy exposition. Having written and directed a feature film (Mr. Misunderstanding, 2020, Amazon Prime) and worked across English, Tamil, and Malayalam, I deeply appreciate how to elevate a creative treatment into an engaging narrative. 
-
-My approach would begin with a thorough review of your existing treatment to refine the beat sheet, followed by developing production-conscious scenes designed for cinematic visuals. 
-
-Could you share more about the core real-world subject or theme of the docudrama?
-
-Warm regards,
-Muralidharan Chinniah""",
-"""The challenge with an AI drama series is keeping characters and settings consistent from shot to shot. That's where B2B Conversations can feel like real television rather than a corporate video.
-
-As an independent filmmaker and screenwriter, I wrote and directed Mr. Misunderstanding (2020), released on Amazon Prime. I bring a filmmaker's eye for pacing, visual storytelling, performance, and character consistency, along with practical experience using AI video and AI advertising tools within production workflows.
-
-For this first episode, I would begin by reviewing your script, visual references, and existing assets, then establish a clear workflow for AI video generation, dialogue, editing, and continuity, so the characters, office environment, and audio stay consistent throughout.
-
-Could you share the visual references and overall style you have in mind for the office setting and characters?
-
-Warm regards,
-Muralidharan Chinniah""",
+"""PASTE YOUR EXAMPLE 1 HERE""",
+"""PASTE YOUR EXAMPLE 2 HERE""",
 ]
 
 def build_draft_instruction():
@@ -195,19 +173,79 @@ Rules:
 Examples of his writing style (match the tone, not the content):
 {examples or "(no examples yet)"}"""
 
-DRAFTS = {}
-
 def draft_proposal(saved):
     cfg = types.GenerateContentConfig(temperature=0.7, system_instruction=build_draft_instruction())
     r = client.models.generate_content(
         model=MODEL, contents=f"Write a proposal for this job:\n\n{saved['text']}", config=cfg)
     return r.text.replace("**", "").replace("#", "").strip()
 
-# ================= 5. THE BOT: 3 ROUTES =================
+# ================= 5. THE FILING CABINET (NEW, Day 13) =================
+db = sqlite3.connect("job_scout.db")
+db.execute("""CREATE TABLE IF NOT EXISTS jobs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT UNIQUE,
+    title       TEXT,
+    raw_text    TEXT,
+    job_json    TEXT,
+    score       REAL,
+    status      TEXT,
+    draft       TEXT,
+    created_at  TEXT)""")
+db.commit()
+
+def fingerprint(text):
+    m = re.search(r"~0[0-9a-z]{10,}", text)              # Upwork job IDs look like ~01abc...
+    if m:
+        return "upwork:" + m.group(0)
+    norm = " ".join(text.lower().split())               # ignore case and extra spaces
+    return "text:" + hashlib.sha256(norm.encode()).hexdigest()[:16]
+
+def find_seen(fp):
+    return db.execute("SELECT id, title, score, status FROM jobs WHERE fingerprint = ?", (fp,)).fetchone()
+
+def save_job(fp, job, raw, score, status):
+    cur = db.execute(
+        "INSERT INTO jobs (fingerprint, title, raw_text, job_json, score, status, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (fp, job.title, raw, job.model_dump_json(), score, status,
+         datetime.datetime.now().isoformat(timespec="minutes")))
+    db.commit()
+    return cur.lastrowid
+
+def update_job(jid, job, raw, score, status):
+    db.execute("UPDATE jobs SET title = ?, raw_text = ?, job_json = ?, score = ?, status = ? WHERE id = ?",
+               (job.title, raw, job.model_dump_json(), score, status, jid))
+    db.commit()
+
+def load_job(jid):
+    row = db.execute("SELECT raw_text, job_json, score, status FROM jobs WHERE id = ?", (jid,)).fetchone()
+    if not row:
+        return None
+    return {"text": row[0], "job": Job.model_validate_json(row[1]), "score": row[2], "status": row[3]}
+
+def set_status(jid, status, draft=None):
+    if draft is None:
+        db.execute("UPDATE jobs SET status = ? WHERE id = ?", (status, jid))
+    else:
+        db.execute("UPDATE jobs SET status = ?, draft = ? WHERE id = ?", (status, draft, jid))
+    db.commit()
+
+# ================= 6. THE PIPELINE (written once, reused) =================
+def run_pipeline(post):
+    job = extract_job(post)
+    passed, reasons, flags = check_filters(job, post)
+    scored = score_job(post, job) if passed else None      # only score jobs that pass
+    status = "new" if passed else "filtered_out"
+    return job, passed, reasons, flags, scored, status
+
+def job_buttons(jid):
+    return [{"text": "✍️ Draft proposal", "callback_data": f"draft:{jid}"},
+            {"text": "⏭ Skip", "callback_data": f"skip:{jid}"}]
+
+# ================= 7. THE BOT =================
 chat_cfg = types.GenerateContentConfig(system_instruction="Reply in plain text, no markdown symbols like ** or #.")
 JOB_MIN_LENGTH, MAX_MESSAGES = 300, 20
 history, offset = [], None
-SAVED_JOBS, next_id = {}, 1                       # job number → saved job
 
 def send(chat_id, text, buttons=None):
     body = {"chat_id": chat_id, "text": text[:4000]}
@@ -215,35 +253,37 @@ def send(chat_id, text, buttons=None):
         body["reply_markup"] = {"inline_keyboard": [buttons]}
     requests.post(f"{API}/sendMessage", json=body)
 
-print("🕵️ Job Scout v0.2 is listening... (Stops by itself after ~10 min)")
+print("🕵️ Job Scout v0.4 (with memory) is listening... (Stops by itself after ~10 min)")
 
-while True:                                       # on a server it runs non-stop
+while True
     r = requests.get(f"{API}/getUpdates", params={"timeout": 10, "offset": offset}, timeout=15).json()
     for upd in r.get("result", []):
         offset = upd["update_id"] + 1
 
-                # ---------- ROUTE 3: a button press ----------
+        # ---------- ROUTE: a button press ----------
         cq = upd.get("callback_query")
         if cq:
             requests.post(f"{API}/answerCallbackQuery", json={"callback_query_id": cq["id"]})
-            if cq["from"]["id"] != ALLOWED_CHAT_ID:                    # 🔒 lock covers buttons too
+            if cq["from"]["id"] != ALLOWED_CHAT_ID:
                 print("   ⛔ Ignored button: not me")
                 continue
             action, jid = cq["data"].split(":", 1)
-            saved = SAVED_JOBS.get(jid)
+            jid = int(jid)
+            saved = load_job(jid)                                       # from the CABINET now
             if not saved:
-                send(ALLOWED_CHAT_ID, "⚠️ I no longer have that job (the bot was restarted). Paste it again.")
+                send(ALLOWED_CHAT_ID, f"⚠️ Job #{jid} isn't in the database.")
                 continue
             title = saved["job"].title
             print(f"Button: {action} #{jid}")
             if action == "skip":
-                send(ALLOWED_CHAT_ID, f"⏭ Skipped: {title}")
+                set_status(jid, "skipped")
+                send(ALLOWED_CHAT_ID, f"⏭ Skipped #{jid}: {title}")
             elif action in ("draft", "redo"):
-                send(ALLOWED_CHAT_ID, f"✍️ Drafting a proposal for: {title}...")
+                send(ALLOWED_CHAT_ID, f"✍️ Drafting a proposal for #{jid}: {title}...")
                 try:
                     draft = draft_proposal(saved)
-                    DRAFTS[jid] = draft
-                    words = len(draft.split())                         # code counts, not the model
+                    set_status(jid, "drafted", draft)                   # the draft is saved too
+                    words = len(draft.split())
                     note = "  ⚠️ over 150 words, trim it" if words > 150 else ""
                     send(ALLOWED_CHAT_ID,
                          f"📝 DRAFT for job #{jid} ({words} words){note}\n"
@@ -252,6 +292,7 @@ while True:                                       # on a server it runs non-stop
                 except Exception as e:
                     send(ALLOWED_CHAT_ID, f"Sorry, drafting failed ({e.__class__.__name__}). Tap Draft again.")
             continue
+
         msg = upd.get("message")
         if not msg or "text" not in msg:
             continue
@@ -262,29 +303,62 @@ while True:                                       # on a server it runs non-stop
             continue
 
         buttons = None
+
         if text == "/reset":
             history = []
-            reply = "Memory cleared. Starting fresh."
+            reply = "Chat memory cleared. (Saved jobs are kept.)"
 
-        # ---------- ROUTE 2: a job post ----------
+        # ---------- /recent: read the cabinet ----------
+        elif text == "/recent":
+            rows = db.execute("SELECT id, title, score, status FROM jobs ORDER BY id DESC LIMIT 5").fetchall()
+            if not rows:
+                reply = "No jobs saved yet."
+            else:
+                reply = "🗂 Last 5 jobs:\n\n" + "\n".join(
+                    f"#{i} · {('⭐ ' + str(s)) if s is not None else '—'} · {st} · {t}" for i, t, s, st in rows)
+
+        # ---------- /add: attach more text to the LAST job ----------
+        elif text.startswith("/add"):
+            extra = text.removeprefix("/add").strip()
+            last = db.execute("SELECT id, raw_text FROM jobs ORDER BY id DESC LIMIT 1").fetchone()
+            if not last or not extra:
+                reply = "Use /add followed by the extra text, after pasting a job."
+            else:
+                jid, old_text = last
+                post = old_text + "\n" + extra
+                send(chat_id, f"➕ Adding to job #{jid} and re-scoring...")
+                try:
+                    job, passed, reasons, flags, scored, status = run_pipeline(post)
+                    update_job(jid, job, post, scored[0] if scored else None, status)
+                    reply = format_reply(job, passed, reasons, flags, scored, jid)
+                    if passed:
+                        buttons = job_buttons(jid)
+                except Exception as e:
+                    reply = f"Sorry, I couldn't update the job ({e.__class__.__name__})."
+
+        # ---------- a job post ----------
         elif text.startswith("/job") or len(text) >= JOB_MIN_LENGTH:
             post = text.removeprefix("/job").strip()
-            send(chat_id, "🔍 Reading the job post...")
-            try:
-                job = extract_job(post)
-                passed, reasons, flags = check_filters(job, post)
-                scored = score_job(post, job) if passed else None       # only score jobs that pass
-                reply = format_reply(job, passed, reasons, flags, scored)
-                if passed:
-                    jid = str(next_id); next_id += 1
-                    SAVED_JOBS[jid] = {"job": job, "text": post, "score": scored[0]}
-                    buttons = [{"text": "✍️ Draft proposal", "callback_data": f"draft:{jid}"},
-                               {"text": "⏭ Skip", "callback_data": f"skip:{jid}"}]
-                print("   Extracted:", job.model_dump())
-            except Exception as e:
-                reply = f"Sorry, I couldn't process this job ({e.__class__.__name__}). Try again."
+            fp = fingerprint(post)
+            seen = find_seen(fp)
+            if seen:                                                    # already in the cabinet
+                sid, stitle, sscore, sstatus = seen
+                reply = f"👀 Already seen: job #{sid}\n📌 {stitle}\n⭐ {sscore if sscore is not None else '—'} · status: {sstatus}"
+                if sstatus in ("new", "drafted"):
+                    buttons = job_buttons(sid)
+            else:
+                send(chat_id, "🔍 Reading the job post...")
+                try:
+                    job, passed, reasons, flags, scored, status = run_pipeline(post)
+                    jid = save_job(fp, job, post, scored[0] if scored else None, status)
+                    reply = format_reply(job, passed, reasons, flags, scored, jid)
+                    if passed:
+                        buttons = job_buttons(jid)
+                    print("   Saved as job", jid)
+                except Exception as e:
+                    reply = f"Sorry, I couldn't process this job ({e.__class__.__name__}). Try again."
 
-        # ---------- ROUTE 1: normal chat ----------
+        # ---------- normal chat ----------
         else:
             history.append(types.Content(role="user", parts=[types.Part(text=text)]))
             try:
