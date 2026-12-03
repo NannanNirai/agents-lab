@@ -17,10 +17,33 @@ from google.genai import types
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 API = f"https://api.telegram.org/bot{TOKEN}"
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
+FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-flash-lite-latest")
 ALLOWED_CHAT_ID = int(os.environ["ALLOWED_CHAT_ID"])
 DATABASE_URL = os.environ["DATABASE_URL"]
 WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
+
+# ================= RETRY + FALLBACK for every Gemini call =================
+import time
+from google.genai import errors as genai_errors
+
+_original_generate = client.models.generate_content
+
+def generate_with_retry(*args, **kwargs):
+    """Retry when Gemini is busy (5xx); switch to the backup model for the last tries."""
+    for attempt in range(4):
+        if attempt >= 2:
+            kwargs["model"] = FALLBACK_MODEL                 # main model still busy: use backup
+        try:
+            return _original_generate(*args, **kwargs)
+        except genai_errors.ServerError as e:
+            if attempt == 3:
+                raise
+            wait = 3 * (attempt + 1)
+            print(f"Gemini busy ({e.code}), retry {attempt + 1} in {wait}s", flush=True)
+            time.sleep(wait)
+
+client.models.generate_content = generate_with_retry   # every Gemini call now retries
 
 # ================= MY PROFILE (edit freely) =================
 MY_PROFILE = """Muralidharan Chinniah, screenwriter and independent filmmaker from Coimbatore, India.
