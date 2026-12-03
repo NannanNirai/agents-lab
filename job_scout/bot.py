@@ -18,7 +18,7 @@ TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 API = f"https://api.telegram.org/bot{TOKEN}"
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
-FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-flash-lite-latest")
+FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
 ALLOWED_CHAT_ID = int(os.environ["ALLOWED_CHAT_ID"])
 DATABASE_URL = os.environ["DATABASE_URL"]
 WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
@@ -396,6 +396,8 @@ JOB_MIN_LENGTH, MAX_MESSAGES = 300, 20
 history = []                                              # chat memory (desk): resets when the server sleeps
 work_lock = threading.Lock()                              # handle one update at a time
 recent_updates = collections.deque(maxlen=200)            # ignore duplicates Telegram may resend
+SPLIT_WINDOW = 10                                         # seconds: pieces of one long post arrive together
+last_job = {"id": None, "date": 0}                        # the job post handled most recently
 
 def send(chat_id, text, buttons=None):
     body = {"chat_id": chat_id, "text": text[:4000]}
@@ -443,6 +445,14 @@ def handle_message(msg):
         print("   ⛔ Ignored: not my chat", flush=True)
         return
 
+    # Telegram splits very long posts into several messages sent in the same moment.
+    # A non-command piece arriving within SPLIT_WINDOW seconds of a job post is treated as /add.
+    sent_at = msg.get("date", 0)
+    if (not text.startswith("/") and last_job["id"]
+            and sent_at - last_job["date"] <= SPLIT_WINDOW):
+        print(f"   Split piece: adding to job #{last_job['id']}", flush=True)
+        text = "/add " + text
+
     buttons = None
     if text == "/reset":
         history = []
@@ -472,6 +482,7 @@ def handle_message(msg):
                 if passed:
                     buttons = job_buttons(jid)
             except Exception as e:
+                print("Add error:", repr(e), flush=True)
                 reply = f"Sorry, I couldn't update the job ({e.__class__.__name__})."
 
     elif text.startswith("/ask"):
@@ -483,6 +494,7 @@ def handle_message(msg):
             try:
                 reply = run_agent(question)
             except Exception as e:
+                print("Agent error:", repr(e), flush=True)
                 reply = f"Sorry, agent error ({e.__class__.__name__})."
 
     elif text.startswith("/job") or len(text) >= JOB_MIN_LENGTH:
@@ -500,6 +512,7 @@ def handle_message(msg):
             try:
                 job, passed, reasons, flags, scored, status = run_pipeline(post)
                 jid = save_job(fp, job, post, scored[0] if scored else None, status)
+                last_job["id"], last_job["date"] = jid, sent_at   # so split pieces can join it
                 reply = format_reply(job, passed, reasons, flags, scored, jid)
                 if passed:
                     buttons = job_buttons(jid)
@@ -507,6 +520,9 @@ def handle_message(msg):
             except Exception as e:
                 print("Job error:", repr(e), flush=True)
                 reply = f"Sorry, I couldn't process this job ({e.__class__.__name__}). Try again."
+
+    elif text.startswith("/"):                            # guardrail: unknown commands never go to chat
+        reply = "Unknown command. Try /recent, /ask, /add, /job or /reset."
 
     else:
         history.append(types.Content(role="user", parts=[types.Part(text=text)]))
