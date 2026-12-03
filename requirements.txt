@@ -1,3 +1,6 @@
 google-genai
 requests
 pydantic
+flask
+gunicorn
+psycopg[binary]
