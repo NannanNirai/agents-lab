@@ -1,15 +1,26 @@
-import requests, time, sqlite3, hashlib, re, datetime
+"""Job Scout v1.0 — Telegram job-screening agent, deployed on Render.
+
+Webhook mode (Telegram calls us), Supabase Postgres for permanent memory.
+All secrets come from environment variables; nothing secret is in this file.
+"""
+import os, re, json, hashlib, datetime, threading, collections
 from typing import Optional
+
+import requests
+import psycopg
+from flask import Flask, request
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
-import os
 
-TOKEN = userdata.get("TELEGRAM_BOT_TOKEN")
+# ================= SETTINGS (from environment variables) =================
+TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 API = f"https://api.telegram.org/bot{TOKEN}"
-client = genai.Client(api_key=userdata.get("GEMINI_API_KEY"))
-MODEL = "gemini-3.5-flash-lite"
-ALLOWED_CHAT_ID = 1259115538
+client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+ALLOWED_CHAT_ID = int(os.environ["ALLOWED_CHAT_ID"])
+DATABASE_URL = os.environ["DATABASE_URL"]
+WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 
 # ================= MY PROFILE (edit freely) =================
 MY_PROFILE = """Muralidharan Chinniah, screenwriter and independent filmmaker from Coimbatore, India.
@@ -200,19 +211,28 @@ def draft_proposal(saved):
         model=MODEL, contents=f"Write a proposal for this job:\n\n{saved['text']}", config=cfg)
     return r.text.replace("**", "").replace("#", "").strip()
 
-# ================= 5. THE FILING CABINET (Day 13) =================
-db = sqlite3.connect("job_scout.db")
-db.execute("""CREATE TABLE IF NOT EXISTS jobs (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    fingerprint TEXT UNIQUE,
-    title       TEXT,
-    raw_text    TEXT,
-    job_json    TEXT,
-    score       REAL,
-    status      TEXT,
-    draft       TEXT,
-    created_at  TEXT)""")
-db.commit()
+# ================= 5. THE FILING CABINET (Supabase Postgres) =================
+def db(sql, params=(), fetch=None):
+    """Run one SQL command. Values always go in `params` (%s placeholders), never into the SQL text."""
+    with psycopg.connect(DATABASE_URL, autocommit=True, prepare_threshold=None) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            if fetch == "one":
+                return cur.fetchone()
+            if fetch == "all":
+                return cur.fetchall()
+
+def init_db():
+    db("""CREATE TABLE IF NOT EXISTS jobs (
+        id          SERIAL PRIMARY KEY,
+        fingerprint TEXT UNIQUE,
+        title       TEXT,
+        raw_text    TEXT,
+        job_json    TEXT,
+        score       REAL,
+        status      TEXT,
+        draft       TEXT,
+        created_at  TEXT)""")
 
 def fingerprint(text):
     m = re.search(r"~0[0-9a-z]{10,}", text)              # Upwork job IDs look like ~01abc...
@@ -222,34 +242,30 @@ def fingerprint(text):
     return "text:" + hashlib.sha256(norm.encode()).hexdigest()[:16]
 
 def find_seen(fp):
-    return db.execute("SELECT id, title, score, status FROM jobs WHERE fingerprint = ?", (fp,)).fetchone()
+    return db("SELECT id, title, score, status FROM jobs WHERE fingerprint = %s", (fp,), "one")
 
 def save_job(fp, job, raw, score, status):
-    cur = db.execute(
-        "INSERT INTO jobs (fingerprint, title, raw_text, job_json, score, status, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (fp, job.title, raw, job.model_dump_json(), score, status,
-         datetime.datetime.now().isoformat(timespec="minutes")))
-    db.commit()
-    return cur.lastrowid
+    row = db("INSERT INTO jobs (fingerprint, title, raw_text, job_json, score, status, created_at) "
+             "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+             (fp, job.title, raw, job.model_dump_json(), score, status,
+              datetime.datetime.now().isoformat(timespec="minutes")), "one")
+    return row[0]
 
 def update_job(jid, job, raw, score, status):
-    db.execute("UPDATE jobs SET title = ?, raw_text = ?, job_json = ?, score = ?, status = ? WHERE id = ?",
-               (job.title, raw, job.model_dump_json(), score, status, jid))
-    db.commit()
+    db("UPDATE jobs SET title = %s, raw_text = %s, job_json = %s, score = %s, status = %s WHERE id = %s",
+       (job.title, raw, job.model_dump_json(), score, status, jid))
 
 def load_job(jid):
-    row = db.execute("SELECT raw_text, job_json, score, status FROM jobs WHERE id = ?", (jid,)).fetchone()
+    row = db("SELECT raw_text, job_json, score, status FROM jobs WHERE id = %s", (jid,), "one")
     if not row:
         return None
     return {"text": row[0], "job": Job.model_validate_json(row[1]), "score": row[2], "status": row[3]}
 
 def set_status(jid, status, draft=None):
     if draft is None:
-        db.execute("UPDATE jobs SET status = ? WHERE id = ?", (status, jid))
+        db("UPDATE jobs SET status = %s WHERE id = %s", (status, jid))
     else:
-        db.execute("UPDATE jobs SET status = ?, draft = ? WHERE id = ?", (status, draft, jid))
-    db.commit()
+        db("UPDATE jobs SET status = %s, draft = %s WHERE id = %s", (status, draft, jid))
 
 # ================= 6. THE PIPELINE (written once, reused) =================
 def run_pipeline(post):
@@ -263,15 +279,15 @@ def job_buttons(jid):
     return [{"text": "✍️ Draft proposal", "callback_data": f"draft:{jid}"},
             {"text": "⏭ Skip", "callback_data": f"skip:{jid}"}]
 
-# ================= 6b. AGENT MODE (Day 13b) =================
+# ================= 6b. AGENT MODE =================
 def tool_list_jobs(status=None, limit=10):
     limit = max(1, min(int(limit or 10), 20))             # guardrail: never more than 20
     if status:
-        rows = db.execute("SELECT id, title, score, status, created_at, job_json FROM jobs "
-                          "WHERE status = ? ORDER BY id DESC LIMIT ?", (status, limit)).fetchall()
+        rows = db("SELECT id, title, score, status, created_at, job_json FROM jobs "
+                  "WHERE status = %s ORDER BY id DESC LIMIT %s", (status, limit), "all")
     else:
-        rows = db.execute("SELECT id, title, score, status, created_at, job_json FROM jobs "
-                          "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        rows = db("SELECT id, title, score, status, created_at, job_json FROM jobs "
+                  "ORDER BY id DESC LIMIT %s", (limit,), "all")
     return {"jobs": [{"id": i, "title": t, "score": s, "status": st, "saved": c,
                       "proposals": Job.model_validate_json(js).proposals}
                      for i, t, s, st, c, js in rows]}
@@ -324,173 +340,207 @@ agent_cfg = types.GenerateContentConfig(
 
 def run_agent(question, max_steps=6):                     # the Step 4 loop, on real data
     contents = [types.Content(role="user", parts=[types.Part(text=question)])]
-    used = []
-    drafts = []                                           # (a) exact drafts, attached by code
+    used, drafts = [], []
     for step in range(1, max_steps + 1):
         r = client.models.generate_content(model=MODEL, contents=contents, config=agent_cfg)
         if not r.function_calls:                          # no order slip = finished
             answer = (r.text or "").replace("**", "").strip()
             if used:
                 answer += f"\n\n🔧 Tools used: {', '.join(dict.fromkeys(used))}"
-            if drafts:                                    # (c) show the real draft text
+            if drafts:
                 answer += "\n\n" + "\n\n".join(drafts)
             return answer
         contents.append(r.candidates[0].content)
         results = []
         for call in r.function_calls:
             args = dict(call.args or {})
-            print(f"   Agent step {step}: {call.name}({args})")
+            print(f"   Agent step {step}: {call.name}({args})", flush=True)
             fn = AGENT_TOOLS.get(call.name)
             try:
                 result = fn(**args) if fn else {"error": f"unknown tool {call.name}"}
             except Exception as e:
-                result = {"error": f"{call.name} failed: {e.__class__.__name__}"}   # errors become results
+                result = {"error": f"{call.name} failed: {e.__class__.__name__}"}
             used.append(call.name)
-            if call.name == "draft_proposal" and "draft" in result:            # (b) keep the exact draft
+            if call.name == "draft_proposal" and "draft" in result:
                 drafts.append(f"📝 DRAFT for job #{result['job_id']} (not sent):\n\n{result['draft']}")
             results.append(types.Part.from_function_response(name=call.name, response=result))
         contents.append(types.Content(role="user", parts=results))
     return "⚠️ I stopped at the step limit without a final answer. Try a simpler question."
 
-# ================= 7. THE BOT =================
+# ================= 7. HANDLING ONE TELEGRAM UPDATE =================
 chat_cfg = types.GenerateContentConfig(system_instruction="Reply in plain text, no markdown symbols like ** or #.")
 JOB_MIN_LENGTH, MAX_MESSAGES = 300, 20
-history, offset = [], None
+history = []                                              # chat memory (desk): resets when the server sleeps
+work_lock = threading.Lock()                              # handle one update at a time
+recent_updates = collections.deque(maxlen=200)            # ignore duplicates Telegram may resend
 
 def send(chat_id, text, buttons=None):
     body = {"chat_id": chat_id, "text": text[:4000]}
     if buttons:
         body["reply_markup"] = {"inline_keyboard": [buttons]}
-    requests.post(f"{API}/sendMessage", json=body)
+    requests.post(f"{API}/sendMessage", json=body, timeout=15)
 
-print("🕵️ Job Scout v0.5 (memory + agent mode) is listening... (Stops by itself after ~10 min)")
+def handle_button(cq):
+    requests.post(f"{API}/answerCallbackQuery", json={"callback_query_id": cq["id"]}, timeout=15)
+    if cq["from"]["id"] != ALLOWED_CHAT_ID:               # 🔒 lock covers buttons too
+        print("   ⛔ Ignored button: not me", flush=True)
+        return
+    action, jid = cq["data"].split(":", 1)
+    jid = int(jid)
+    saved = load_job(jid)
+    if not saved:
+        send(ALLOWED_CHAT_ID, f"⚠️ Job #{jid} isn't in the database.")
+        return
+    title = saved["job"].title
+    print(f"Button: {action} #{jid}", flush=True)
+    if action == "skip":
+        set_status(jid, "skipped")
+        send(ALLOWED_CHAT_ID, f"⏭ Skipped #{jid}: {title}")
+    elif action in ("draft", "redo"):
+        send(ALLOWED_CHAT_ID, f"✍️ Drafting a proposal for #{jid}: {title}...")
+        try:
+            draft = draft_proposal(saved)
+            set_status(jid, "drafted", draft)
+            words = len(draft.split())                    # code counts, not the model
+            note = "  ⚠️ over 150 words, trim it" if words > 150 else ""
+            send(ALLOWED_CHAT_ID,
+                 f"📝 DRAFT for job #{jid} ({words} words){note}\n"
+                 f"Review, edit and send it yourself on Upwork:\n\n{draft}",
+                 [{"text": "🔁 Rewrite", "callback_data": f"redo:{jid}"}])
+        except Exception as e:
+            send(ALLOWED_CHAT_ID, f"Sorry, drafting failed ({e.__class__.__name__}). Tap Draft again.")
 
-while True
-    r = requests.get(f"{API}/getUpdates", params={"timeout": 10, "offset": offset}, timeout=15).json()
-    for upd in r.get("result", []):
-        offset = upd["update_id"] + 1
+def handle_message(msg):
+    global history
+    if "text" not in msg:
+        return
+    chat_id, text = msg["chat"]["id"], msg["text"]
+    print(f"Got from {chat_id}: {text[:60]}...", flush=True)
+    if chat_id != ALLOWED_CHAT_ID:                        # 🔒 only me
+        print("   ⛔ Ignored: not my chat", flush=True)
+        return
 
-        # ---------- ROUTE: a button press ----------
-        cq = upd.get("callback_query")
-        if cq:
-            requests.post(f"{API}/answerCallbackQuery", json={"callback_query_id": cq["id"]})
-            if cq["from"]["id"] != ALLOWED_CHAT_ID:                    # 🔒 lock covers buttons too
-                print("   ⛔ Ignored button: not me")
-                continue
-            action, jid = cq["data"].split(":", 1)
-            jid = int(jid)
-            saved = load_job(jid)                                       # from the CABINET
-            if not saved:
-                send(ALLOWED_CHAT_ID, f"⚠️ Job #{jid} isn't in the database.")
-                continue
-            title = saved["job"].title
-            print(f"Button: {action} #{jid}")
-            if action == "skip":
-                set_status(jid, "skipped")
-                send(ALLOWED_CHAT_ID, f"⏭ Skipped #{jid}: {title}")
-            elif action in ("draft", "redo"):
-                send(ALLOWED_CHAT_ID, f"✍️ Drafting a proposal for #{jid}: {title}...")
-                try:
-                    draft = draft_proposal(saved)
-                    set_status(jid, "drafted", draft)
-                    words = len(draft.split())                         # code counts, not the model
-                    note = "  ⚠️ over 150 words, trim it" if words > 150 else ""
-                    send(ALLOWED_CHAT_ID,
-                         f"📝 DRAFT for job #{jid} ({words} words){note}\n"
-                         f"Review, edit and send it yourself on Upwork:\n\n{draft}",
-                         [{"text": "🔁 Rewrite", "callback_data": f"redo:{jid}"}])
-                except Exception as e:
-                    send(ALLOWED_CHAT_ID, f"Sorry, drafting failed ({e.__class__.__name__}). Tap Draft again.")
-            continue
+    buttons = None
+    if text == "/reset":
+        history = []
+        reply = "Chat memory cleared. (Saved jobs are kept.)"
 
-        msg = upd.get("message")
-        if not msg or "text" not in msg:
-            continue
-        chat_id, text = msg["chat"]["id"], msg["text"]
-        print(f"Got from {chat_id}: {text[:60]}...")
-        if chat_id != ALLOWED_CHAT_ID:
-            print("   ⛔ Ignored: not my chat")
-            continue
-
-        buttons = None
-
-        if text == "/reset":
-            history = []
-            reply = "Chat memory cleared. (Saved jobs are kept.)"
-
-        # ---------- /recent: read the cabinet ----------
-        elif text == "/recent":
-            rows = db.execute("SELECT id, title, score, status FROM jobs ORDER BY id DESC LIMIT 5").fetchall()
-            if not rows:
-                reply = "No jobs saved yet."
-            else:
-                reply = "🗂 Last 5 jobs:\n\n" + "\n".join(
-                    f"#{i} · {('⭐ ' + str(s)) if s is not None else '—'} · {st} · {t}" for i, t, s, st in rows)
-
-        # ---------- /add: attach more text to the LAST job ----------
-        elif text.startswith("/add"):
-            extra = text.removeprefix("/add").strip()
-            last = db.execute("SELECT id, raw_text FROM jobs ORDER BY id DESC LIMIT 1").fetchone()
-            if not last or not extra:
-                reply = "Use /add followed by the extra text, after pasting a job."
-            else:
-                jid, old_text = last
-                post = old_text + "\n" + extra
-                send(chat_id, f"➕ Adding to job #{jid} and re-scoring...")
-                try:
-                    job, passed, reasons, flags, scored, status = run_pipeline(post)
-                    update_job(jid, job, post, scored[0] if scored else None, status)
-                    reply = format_reply(job, passed, reasons, flags, scored, jid)
-                    if passed:
-                        buttons = job_buttons(jid)
-                except Exception as e:
-                    reply = f"Sorry, I couldn't update the job ({e.__class__.__name__})."
-
-        # ---------- /ask: AGENT MODE (Day 13b) ----------
-        elif text.startswith("/ask"):
-            question = text.removeprefix("/ask").strip()
-            if not question:
-                reply = "Ask me something, e.g. /ask which new jobs should I apply to first?"
-            else:
-                send(chat_id, "🤔 Thinking...")
-                try:
-                    reply = run_agent(question)
-                except Exception as e:
-                    reply = f"Sorry, agent error ({e.__class__.__name__})."
-
-        # ---------- a job post ----------
-        elif text.startswith("/job") or len(text) >= JOB_MIN_LENGTH:
-            post = text.removeprefix("/job").strip()
-            fp = fingerprint(post)
-            seen = find_seen(fp)
-            if seen:                                                    # already in the cabinet
-                sid, stitle, sscore, sstatus = seen
-                reply = (f"👀 Already seen: job #{sid}\n📌 {stitle}\n"
-                         f"⭐ {sscore if sscore is not None else '—'} · status: {sstatus}")
-                if sstatus in ("new", "drafted"):
-                    buttons = job_buttons(sid)
-            else:
-                send(chat_id, "🔍 Reading the job post...")
-                try:
-                    job, passed, reasons, flags, scored, status = run_pipeline(post)
-                    jid = save_job(fp, job, post, scored[0] if scored else None, status)
-                    reply = format_reply(job, passed, reasons, flags, scored, jid)
-                    if passed:
-                        buttons = job_buttons(jid)
-                    print("   Saved as job", jid)
-                except Exception as e:
-                    reply = f"Sorry, I couldn't process this job ({e.__class__.__name__}). Try again."
-
-        # ---------- normal chat ----------
+    elif text == "/recent":
+        rows = db("SELECT id, title, score, status FROM jobs ORDER BY id DESC LIMIT 5", fetch="all")
+        if not rows:
+            reply = "No jobs saved yet."
         else:
-            history.append(types.Content(role="user", parts=[types.Part(text=text)]))
-            try:
-                reply = client.models.generate_content(model=MODEL, contents=history, config=chat_cfg).text
-                reply = reply.replace("**", "").replace("#", "")
-                history.append(types.Content(role="model", parts=[types.Part(text=reply)]))
-                history = history[-MAX_MESSAGES:]
-            except Exception as e:
-                history.pop()
-                reply = f"Sorry, AI error: {e.__class__.__name__}. Try again in a minute."
+            reply = "🗂 Last 5 jobs:\n\n" + "\n".join(
+                f"#{i} · {('⭐ ' + str(s)) if s is not None else '—'} · {st} · {t}" for i, t, s, st in rows)
 
-        send(chat_id, reply, buttons)
+    elif text.startswith("/add"):
+        extra = text.removeprefix("/add").strip()
+        last = db("SELECT id, raw_text FROM jobs ORDER BY id DESC LIMIT 1", fetch="one")
+        if not last or not extra:
+            reply = "Use /add followed by the extra text, after pasting a job."
+        else:
+            jid, old_text = last
+            post = old_text + "\n" + extra
+            send(chat_id, f"➕ Adding to job #{jid} and re-scoring...")
+            try:
+                job, passed, reasons, flags, scored, status = run_pipeline(post)
+                update_job(jid, job, post, scored[0] if scored else None, status)
+                reply = format_reply(job, passed, reasons, flags, scored, jid)
+                if passed:
+                    buttons = job_buttons(jid)
+            except Exception as e:
+                reply = f"Sorry, I couldn't update the job ({e.__class__.__name__})."
+
+    elif text.startswith("/ask"):
+        question = text.removeprefix("/ask").strip()
+        if not question:
+            reply = "Ask me something, e.g. /ask which new jobs should I apply to first?"
+        else:
+            send(chat_id, "🤔 Thinking...")
+            try:
+                reply = run_agent(question)
+            except Exception as e:
+                reply = f"Sorry, agent error ({e.__class__.__name__})."
+
+    elif text.startswith("/job") or len(text) >= JOB_MIN_LENGTH:
+        post = text.removeprefix("/job").strip()
+        fp = fingerprint(post)
+        seen = find_seen(fp)
+        if seen:
+            sid, stitle, sscore, sstatus = seen
+            reply = (f"👀 Already seen: job #{sid}\n📌 {stitle}\n"
+                     f"⭐ {sscore if sscore is not None else '—'} · status: {sstatus}")
+            if sstatus in ("new", "drafted"):
+                buttons = job_buttons(sid)
+        else:
+            send(chat_id, "🔍 Reading the job post...")
+            try:
+                job, passed, reasons, flags, scored, status = run_pipeline(post)
+                jid = save_job(fp, job, post, scored[0] if scored else None, status)
+                reply = format_reply(job, passed, reasons, flags, scored, jid)
+                if passed:
+                    buttons = job_buttons(jid)
+                print("   Saved as job", jid, flush=True)
+            except Exception as e:
+                reply = f"Sorry, I couldn't process this job ({e.__class__.__name__}). Try again."
+
+    else:
+        history.append(types.Content(role="user", parts=[types.Part(text=text)]))
+        try:
+            reply = client.models.generate_content(model=MODEL, contents=history, config=chat_cfg).text
+            reply = reply.replace("**", "").replace("#", "")
+            history.append(types.Content(role="model", parts=[types.Part(text=reply)]))
+            history = history[-MAX_MESSAGES:]
+        except Exception as e:
+            history.pop()
+            reply = f"Sorry, AI error: {e.__class__.__name__}. Try again in a minute."
+
+    send(chat_id, reply, buttons)
+
+def handle_update(upd):
+    uid = upd.get("update_id")
+    with work_lock:
+        if uid in recent_updates:                         # Telegram resent it: already handled
+            return
+        recent_updates.append(uid)
+        try:
+            if upd.get("callback_query"):
+                handle_button(upd["callback_query"])
+            elif upd.get("message"):
+                handle_message(upd["message"])
+        except Exception as e:
+            print("Error handling update:", repr(e), flush=True)
+
+# ================= 8. THE WEB SERVER (webhook mode) =================
+app = Flask(__name__)
+
+@app.get("/")
+def health():
+    return "Job Scout is running ✅"
+
+@app.post("/telegram")
+def telegram_webhook():
+    # 🔒 Only Telegram knows this secret, so fake requests are rejected
+    if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
+        return "forbidden", 403
+    upd = request.get_json(silent=True) or {}
+    threading.Thread(target=handle_update, args=(upd,), daemon=True).start()   # answer Telegram fast
+    return "ok"
+
+def register_webhook():
+    base = os.environ.get("RENDER_EXTERNAL_URL")          # Render provides this automatically
+    if not base:
+        print("RENDER_EXTERNAL_URL not set: webhook not registered", flush=True)
+        return
+    r = requests.post(f"{API}/setWebhook", json={
+        "url": f"{base}/telegram",
+        "secret_token": WEBHOOK_SECRET,
+        "allowed_updates": ["message", "callback_query"],
+    }, timeout=15).json()
+    print("setWebhook:", r.get("ok"), r.get("description"), flush=True)
+
+init_db()
+register_webhook()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
