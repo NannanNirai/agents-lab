@@ -482,6 +482,7 @@ def handle_message(msg):
                     buttons = job_buttons(jid)
                 print("   Saved as job", jid, flush=True)
             except Exception as e:
+                print("Job error:", repr(e), flush=True)
                 reply = f"Sorry, I couldn't process this job ({e.__class__.__name__}). Try again."
 
     else:
